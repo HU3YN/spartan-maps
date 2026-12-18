@@ -1,0 +1,302 @@
+<!doctype html>
+<!-- index.html -- PROVIDED, do not edit. The map page; it calls the C++ server's /api/... addresses. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spartan Maps</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root { --blue: #0055a2; --gold: #e5a823; --ink: #1c2430; --muted: #5d6877; --line: #d9dee5; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); }
+  #map { position: absolute; inset: 0; }
+  #panel {
+    position: absolute; z-index: 1000; top: 12px; left: 12px; width: 340px; max-width: calc(100% - 24px);
+    background: #fff; border-radius: 10px; box-shadow: 0 2px 14px rgba(0,0,0,.18); padding: 14px 14px 12px;
+  }
+  h1 { margin: 0 0 10px; font-size: 18px; color: var(--blue); }
+  h1 span { color: var(--gold); }
+  .field { position: relative; margin-bottom: 8px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+  .field input {
+    width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit;
+  }
+  .field input:focus { outline: 2px solid var(--blue); border-color: transparent; }
+  .suggestions {
+    position: absolute; left: 0; right: 0; top: 100%; z-index: 10; margin: 2px 0 0; padding: 4px 0; list-style: none;
+    background: #fff; border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,.12);
+  }
+  .suggestions:empty { display: none; }
+  .suggestions li { padding: 6px 10px; cursor: pointer; }
+  .suggestions li.active, .suggestions li:hover { background: #eef4fb; }
+  .suggestions li .abbr { color: var(--muted); font-size: 13px; margin-left: 4px; }
+  .suggestions li.empty { color: var(--muted); cursor: default; background: none; }
+  .row { display: flex; gap: 8px; margin-top: 4px; }
+  button {
+    font: inherit; border-radius: 6px; padding: 8px 12px; cursor: pointer; border: 1px solid var(--line); background: #fff;
+  }
+  button.primary { flex: 1; background: var(--blue); color: #fff; border-color: var(--blue); font-weight: 600; }
+  button.primary:disabled { opacity: .45; cursor: default; }
+  #result { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+  #result:empty { display: none; }
+  #result .big { font-size: 20px; font-weight: 600; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .error { color: #b3261e; }
+  .options { margin-top: 10px; display: flex; gap: 14px; font-size: 13px; color: var(--muted); }
+  .options label { cursor: pointer; }
+  .popup-list { margin: 0; padding: 0; list-style: none; min-width: 300px; }
+  .popup-list li { display: flex; align-items: center; gap: 6px; padding: 3px 0; }
+  .popup-list li span { flex: 1; }
+  .popup-list li span b { font-weight: normal; color: var(--muted); white-space: nowrap; }
+  .popup-list button { padding: 2px 7px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="panel">
+  <h1>Spartan <span>Maps</span></h1>
+  <div class="field">
+    <label for="from">From</label>
+    <input id="from" autocomplete="off" placeholder="Building name or code, e.g. KING">
+    <ul class="suggestions" id="from-list"></ul>
+  </div>
+  <div class="field">
+    <label for="to">To</label>
+    <input id="to" autocomplete="off" placeholder="e.g. Engineering">
+    <ul class="suggestions" id="to-list"></ul>
+  </div>
+  <div class="row">
+    <button id="swap" title="Swap start and destination">⇅</button>
+    <button id="go" class="primary" disabled>Get directions</button>
+  </div>
+  <div id="result"></div>
+  <div class="options">
+    <label><input type="checkbox" id="show-walkways"> Show walkways</label>
+    <label><input type="checkbox" id="show-offcampus"> Off-campus places</label>
+  </div>
+  <p class="muted" style="margin:8px 0 0">Tip: click anywhere on the map to see the nearest buildings.</p>
+</div>
+
+<script>
+const map = L.map("map", { zoomControl: false }).setView([37.3352, -121.8811], 17);
+L.control.zoom({ position: "bottomright" }).addTo(map);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 20, maxNativeZoom: 19, attribution: "&copy; OpenStreetMap contributors"
+}).addTo(map);
+
+const state = { from: null, to: null };        // selected buildings {id, name, ...}
+const routeLayer = L.layerGroup().addTo(map);
+const entranceLayer = L.layerGroup().addTo(map);   // entrances of the chosen buildings
+const buildingLayer = L.layerGroup().addTo(map);
+const offCampusLayer = L.layerGroup();
+let walkwayLayer = null;
+let buildings = [];
+
+const $ = (id) => document.getElementById(id);
+const label = (b) => b.name + (b.abbr ? " (" + b.abbr + ")" : "");
+
+async function api(path) {
+  const res = await fetch(path);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || res.statusText);
+  return body;
+}
+
+function showMessage(html) { $("result").innerHTML = html; }
+function serverDown() {
+  showMessage('<span class="error">Can\'t reach the C++ server. Is the program still running?</span>');
+}
+
+// ---------------------------------------------------------------- buildings on the map
+api("/api/buildings").then((list) => {
+  buildings = list;
+  for (const b of list) {
+    const marker = L.circleMarker([b.lat, b.lon], {
+      radius: b.onCampus ? 5 : 4, weight: 1.5, color: b.onCampus ? "#0055a2" : "#8a6d1f",
+      fillColor: b.onCampus ? "#ffffff" : "#f6e3b4", fillOpacity: 1
+    }).bindTooltip(label(b));
+    marker.on("click", () => openChooser([b.lat, b.lon], [b], label(b)));
+    (b.onCampus ? buildingLayer : offCampusLayer).addLayer(marker);
+  }
+}).catch(serverDown);
+
+$("show-offcampus").addEventListener("change", (e) =>
+  e.target.checked ? offCampusLayer.addTo(map) : map.removeLayer(offCampusLayer));
+
+// ---------------------------------------------------------------- walkway overlay (for debugging)
+$("show-walkways").addEventListener("change", async (e) => {
+  if (!e.target.checked) { if (walkwayLayer) map.removeLayer(walkwayLayer); return; }
+  if (!walkwayLayer) {
+    const g = await api("/api/graph");
+    walkwayLayer = L.layerGroup();
+    const colors = { outdoor: "#7a8594", stairs: "#d62728", indoor: "#8e44ad" };
+    const byTag = {};
+    for (const [u, v, tag] of g.edges) (byTag[tag] = byTag[tag] || []).push([g.nodes[u], g.nodes[v]]);
+    for (const tag in byTag)
+      L.polyline(byTag[tag], { color: colors[tag] || "#7a8594", weight: tag === "outdoor" ? 1.5 : 3,
+        opacity: .8, interactive: false, dashArray: tag === "indoor" ? "4 4" : null }).addTo(walkwayLayer);
+  }
+  walkwayLayer.addTo(map);
+  walkwayLayer.eachLayer((l) => l.bringToBack());
+});
+
+// ---------------------------------------------------------------- autocomplete (binary search tree)
+function setupField(which) {
+  const input = $(which), list = $(which + "-list");
+  let items = [], active = -1, timer = null, requestNo = 0;
+
+  function render() {
+    list.innerHTML = "";
+    if (input.value.trim() && items.length === 0) {
+      list.innerHTML = '<li class="empty">No matching buildings</li>';
+      return;
+    }
+    items.forEach((b, i) => {
+      const li = document.createElement("li");
+      li.className = i === active ? "active" : "";
+      li.innerHTML = b.name.replace(/</g, "&lt;") + (b.abbr ? '<span class="abbr">' + b.abbr + "</span>" : "");
+      li.addEventListener("mousedown", (e) => { e.preventDefault(); choose(b); });
+      list.appendChild(li);
+    });
+  }
+
+  function choose(b) {
+    state[which] = b;
+    input.value = label(b);
+    showEntrances();
+    items = []; list.innerHTML = "";
+    updateButton();
+    if (state.from && state.to) getDirections();
+  }
+
+  input.addEventListener("input", () => {
+    state[which] = null; updateButton();
+    clearTimeout(timer);
+    const q = input.value.trim();
+    if (!q) { items = []; list.innerHTML = ""; return; }
+    timer = setTimeout(async () => {
+      const mine = ++requestNo;
+      try {
+        const res = await api("/api/autocomplete?limit=8&q=" + encodeURIComponent(q));
+        if (mine !== requestNo) return;       // a newer request is on its way
+        items = res.results; active = items.length ? 0 : -1; render();
+      } catch { serverDown(); }
+    }, 120);
+  });
+
+  input.addEventListener("keydown", (e) => {
+    if (!items.length) return;
+    if (e.key === "ArrowDown") { active = (active + 1) % items.length; render(); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { active = (active - 1 + items.length) % items.length; render(); e.preventDefault(); }
+    else if (e.key === "Enter" && active >= 0) { choose(items[active]); e.preventDefault(); }
+    else if (e.key === "Escape") { items = []; list.innerHTML = ""; }
+  });
+  input.addEventListener("blur", () => setTimeout(() => { list.innerHTML = ""; }, 100));
+  return choose;
+}
+const chooseFrom = setupField("from");
+const chooseTo = setupField("to");
+
+function updateButton() { $("go").disabled = !(state.from && state.to); }
+
+// Every entrance of the chosen buildings, as small rings (start green, destination gold).
+function showEntrances() {
+  entranceLayer.clearLayers();
+  for (const [b, color] of [[state.from, "#2e7d32"], [state.to, "#b7791f"]]) {
+    if (!b || !b.entrances) continue;
+    for (const p of b.entrances)
+      L.circleMarker(p, { radius: 4, weight: 2, color, fillColor: "#fff", fillOpacity: 1 })
+        .bindTooltip("Entrance: " + b.name).addTo(entranceLayer);
+  }
+}
+
+$("swap").addEventListener("click", () => {
+  const f = state.from, t = state.to, fv = $("from").value, tv = $("to").value;
+  state.from = t; state.to = f; $("from").value = tv; $("to").value = fv;
+  updateButton(); showEntrances();
+  if (state.from && state.to) getDirections();
+});
+
+// ---------------------------------------------------------------- directions (Dijkstra)
+$("go").addEventListener("click", getDirections);
+
+async function getDirections() {
+  if (!state.from || !state.to) return;
+  routeLayer.clearLayers();
+  let r;
+  try { r = await api("/api/route?from=" + state.from.id + "&to=" + state.to.id); }
+  catch (e) { showMessage('<span class="error">' + e.message + "</span>"); return; }
+
+  if (r.found && r.path.length === 1 && r.meters === 0) {
+    showMessage(state.from.name + " and " + state.to.name + " share an entrance, so you're already there." +
+      '<div class="muted">shortestPath() took ' + r.ms.toFixed(2) + " ms</div>");
+    map.setView(r.path[0], Math.max(map.getZoom(), 18));
+    return;
+  }
+  if (!r.found || r.path.length < 2) {
+    showMessage(r.found ? '<span class="error">shortestPath() returned a route with ' + r.path.length + ' node(s).</span>'
+                        : "No walking route found between these buildings.");
+    return;
+  }
+  const line = L.polyline(r.path, { color: "#0055a2", weight: 7, opacity: .85 }).addTo(routeLayer);
+  L.polyline(r.path, { color: "#ffffff", weight: 2, opacity: .9, dashArray: "1 8" }).addTo(routeLayer);
+  L.circleMarker(r.path[0], { radius: 8, color: "#fff", weight: 3, fillColor: "#2e7d32", fillOpacity: 1 })
+    .bindTooltip("Start: " + state.from.name).addTo(routeLayer);
+  L.circleMarker(r.path[r.path.length - 1], { radius: 8, color: "#fff", weight: 3, fillColor: "#e5a823", fillOpacity: 1 })
+    .bindTooltip("Destination: " + state.to.name).addTo(routeLayer);
+  map.fitBounds(line.getBounds(), { paddingTopLeft: [370, 40], paddingBottomRight: [40, 40] });
+
+  const minutes = Math.max(1, Math.round(r.meters / 1.4 / 60));   // walking about 1.4 m/s
+  showMessage('<div class="big">' + minutes + " min walk</div>" +
+    '<div>' + Math.round(r.meters) + " m · " + r.path.length + " points on the path</div>" +
+    '<div class="muted">Entrances searched: ' + state.from.entrances.length + " at the start, " +
+      state.to.entrances.length + " at the destination</div>" +
+    '<div class="muted">shortestPath() took ' + r.ms.toFixed(2) + " ms</div>");
+}
+
+// ---------------------------------------------------------------- nearest buildings (min-heap)
+map.on("click", async (e) => {
+  try {
+    const r = await api("/api/nearest?k=5&lat=" + e.latlng.lat + "&lon=" + e.latlng.lng);
+    if (!r.results.length) { L.popup().setLatLng(e.latlng).setContent("nearestBuildings() returned nothing").openOn(map); return; }
+    openChooser(e.latlng, r.results, "Nearest buildings", r.ms);
+  } catch { serverDown(); }
+});
+
+// A popup listing buildings, each with "From" and "To" buttons.
+function openChooser(latlng, list, title, ms) {
+  const box = document.createElement("div");
+  box.innerHTML = "<strong>" + title.replace(/</g, "&lt;") + "</strong>";
+  const ul = document.createElement("ul");
+  ul.className = "popup-list";
+  for (const b of list) {
+    const li = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = list.length > 1 || b.meters !== undefined ? b.name + " " : "Directions";
+    if (b.meters !== undefined) {
+      const d = document.createElement("b");
+      d.textContent = Math.round(b.meters) + " m";
+      name.appendChild(d);
+    }
+    const f = document.createElement("button"), t = document.createElement("button");
+    f.textContent = "From"; t.textContent = "To";
+    f.onclick = () => { chooseFrom(b); map.closePopup(); };
+    t.onclick = () => { chooseTo(b); map.closePopup(); };
+    li.append(name, f, t);
+    ul.appendChild(li);
+  }
+  box.appendChild(ul);
+  if (ms !== undefined) {
+    const note = document.createElement("div");
+    note.className = "muted";
+    note.textContent = "nearestBuildings() took " + ms.toFixed(2) + " ms";
+    box.appendChild(note);
+  }
+  L.popup().setLatLng(latlng).setContent(box).openOn(map);
+}
+</script>
+</body>
+</html>
